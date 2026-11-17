@@ -23,6 +23,11 @@ Métricas por fase:
     informar, estimada pela mediana do dt;
   * média de calls e triangles (por quadro, soma dos dois olhos).
 
+Com --max-phase-s N, cada fase mais longa que N segundos é recortada nos
+seus primeiros N segundos (quadros com t - t_início < N s), e as janelas de
+FPS passam a ser exatamente N. As colunas duration_raw_s e trimmed registram
+a duração original e se houve recorte.
+
 Saídas em --out:
   runs/<log>.csv     uma linha por repetição × fase, para cada execução
   perf_runs.csv      todas as repetições juntas
@@ -139,10 +144,11 @@ def refresh_rates(log: ProtVRLog, df: pd.DataFrame) -> tuple[pd.Series, str]:
     return pd.Series(estimate, index=df.index), "estimated"
 
 
-def segment_metrics(seg: pd.DataFrame, drop_factor: float) -> dict:
+def segment_metrics(seg: pd.DataFrame, drop_factor: float, span_ms: float | None = None) -> dict:
+    """`span_ms`: duração nominal do segmento recortado (None = até o último quadro)."""
     t = seg["t"].to_numpy()
     rel = t - t[0]
-    n_full = int(np.floor(rel[-1] / 1000.0))
+    n_full = int(np.floor((span_ms if span_ms is not None else rel[-1]) / 1000.0))
     if n_full > 0:
         windows = np.floor(rel / 1000.0).astype(int)
         counts = np.bincount(windows[windows < n_full], minlength=n_full).astype(float)
@@ -156,7 +162,7 @@ def segment_metrics(seg: pd.DataFrame, drop_factor: float) -> dict:
     dropped = int((dt > threshold).sum())
 
     return {
-        "duration_s": rel[-1] / 1000.0,
+        "duration_s": (span_ms if span_ms is not None else rel[-1]) / 1000.0,
         "n_frames": len(seg),
         "n_windows": n_full,
         "fps_mean": fps_mean,
@@ -180,7 +186,7 @@ def condition_label(instancing) -> str:
     return "instanced" if instancing else "non-instanced"
 
 
-def analyse_log(path: Path, drop_factor: float) -> tuple[pd.DataFrame, pd.DataFrame]:
+def analyse_log(path: Path, drop_factor: float, max_phase_s: float | None = None) -> tuple[pd.DataFrame, pd.DataFrame]:
     log = load_log(path)
     scenario = log.scenario or "sem-cenario"
     instancing = log.instancing
@@ -209,9 +215,15 @@ def analyse_log(path: Path, drop_factor: float) -> tuple[pd.DataFrame, pd.DataFr
         if len(seg) < 2:
             warn(f"{path.name}: ciclo {s['cycle']} fase {s['phase']} sem quadros em XR suficientes; ignorado.")
             continue
+        raw_s = (seg["t"].iloc[-1] - seg["t"].iloc[0]) / 1000.0
+        span_ms = None
+        if max_phase_s is not None and raw_s > max_phase_s:
+            span_ms = max_phase_s * 1000.0
+            seg = seg[(seg["t"] - seg["t"].iloc[0]) < span_ms]
         rows.append({**base, "cycle": s["cycle"], "phase": s["phase"],
                      "frame_start": s["start"], "frame_end": s["end"],
-                     "refresh_source": rate_source, **segment_metrics(seg, drop_factor)})
+                     "refresh_source": rate_source, "duration_raw_s": raw_s, "trimmed": span_ms is not None,
+                     **segment_metrics(seg, drop_factor, span_ms)})
     if not rows:
         warn(f"{path.name}: nenhuma fase marcada (botão A/X) encontrada.")
     return pd.DataFrame(rows), loads
@@ -232,12 +244,14 @@ def main() -> int:
     parser.add_argument("--out", type=Path, default=Path("results/perf"), help="pasta de saída")
     parser.add_argument("--drop-factor", type=float, default=1.5,
                         help="quadro perdido se dt > FATOR × intervalo nominal (padrão: 1.5)")
+    parser.add_argument("--max-phase-s", type=float, default=None,
+                        help="recorta nos primeiros N segundos as fases mais longas que N (padrão: sem recorte)")
     args = parser.parse_args()
 
     (args.out / "runs").mkdir(parents=True, exist_ok=True)
     all_runs, all_loads = [], []
     for path in args.logs:
-        runs, loads = analyse_log(path, args.drop_factor)
+        runs, loads = analyse_log(path, args.drop_factor, args.max_phase_s)
         if not runs.empty:
             runs.to_csv(args.out / "runs" / f"{path.stem}.csv", index=False, float_format="%.4f")
             all_runs.append(runs)

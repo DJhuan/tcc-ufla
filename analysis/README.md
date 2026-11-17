@@ -201,7 +201,13 @@ fases marcadas pelo botão A/X (ver `docs/INSTRUMENTACAO.md`, §8).
 pip install -r requirements-perf.txt
 python perf_summary.py ../logs/protvr-log-*.json --out results/perf
 # opcional: --drop-factor 1.5  (quadro perdido se dt > fator × 1000/frameRate)
+# opcional: --max-phase-s 60   (recorta nos primeiros 60 s as fases mais longas)
 ```
+
+Com `--max-phase-s N`, cada fase mais longa que N segundos entra só com os
+seus primeiros N segundos, e as janelas de FPS passam a ser exatamente N. Isso
+corrige toques tardios no A/X. As colunas `duration_raw_s` e `trimmed` do
+`perf_runs.csv` registram a duração original e se houve recorte.
 
 Saídas em `results/perf/`:
 
