@@ -229,69 +229,111 @@ def main() -> int:
     }
     (out / "metadata.json").write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
 
-    # RESUMO.md
-    md = ["# Análise complementar com LLM multimodal", ""]
+    # RESUMO.md — ordem pedida para o texto do TCC; o resto vai para o apêndice.
+    main_clip = "CLIP ViT-B-32 S"
+
+    def criterion_cell(per_state_csv: Path) -> str:
+        if not per_state_csv.exists():
+            return "—"
+        ps = pd.read_csv(per_state_csv)
+        hits = ps[ps["meets_criterion"].astype(bool)]
+        if hits.empty:
+            return "nenhum"
+        return ", ".join(f"{r.state} (rev. {fmt_pct(r.recall)}, prec. {fmt_pct(r.precision)})" for r in hits.itertuples())
+
+    md = ["# Análise complementar com LLM multimodal (Claude)", ""]
     md.append(f"Gerado em {meta['generated_at']} por `analysis/mllm_eval.py`.")
-    md += ["", "## Metadados", ""]
-    md.append(f"- Modelo solicitado: {', '.join(meta['model_requested']) or '—'}")
-    md.append(f"- Modelo informado pela API: {', '.join(meta['models_reported_by_api']) or '—'}")
-    md.append(f"- Claude Code: {', '.join(meta['claude_versions']) or '—'}; esforço: {', '.join(meta['effort']) or '—'}")
-    md.append(f"- SHA-256 do modelo de pergunta: `{', '.join(meta['template_sha256']) or '—'}`")
-    md.append(f"- SHA-256 do system prompt: `{', '.join(meta['system_prompt_sha256']) or '—'}`")
-    md.append(f"- Chamadas entre {meta['first_call']} e {meta['last_call']} ({meta['n_sessions']} execução(ões))")
-    md.append(f"- Rodada 1: {meta['run1_completed']}/{meta['run1_total']} quadros; "
-              f"rodada 2: {meta['run2_completed']}/{meta['run2_total']}")
-    md += ["", "## Respostas por condição", "", md_table(counts), ""]
-    md.append("Métricas calculadas sobre os quadros com resposta válida. "
-              "A coluna `top-1 (inválida = erro)` conta as inválidas e as ausentes como erro.")
 
-    if not summary.empty:
-        s = summary.copy()
-        for c in ("accuracy_top1", "accuracy_top2", "accuracy_top1_invalid_as_error"):
-            s[c] = s[c].map(fmt_pct)
-        s["f1_macro"] = s["f1_macro"].map(lambda x: f"{x:.3f}")
-        s = s.rename(columns={"classifier": "classificador", "condition": "condição", "n_frames": "n",
-                              "accuracy_top1": "top-1", "accuracy_top2": "top-2", "f1_macro": "F1 macro",
-                              "accuracy_top1_invalid_as_error": "top-1 (inválida = erro)",
-                              "states_meeting_criterion": "revocação ≥ 50%"})
-        md += ["", "## Resumo (LLM e CLIP no mesmo subconjunto)", "", md_table(s.sort_values(["condição", "classificador"])), ""]
+    # 1. Quadros classificados e inválidos
+    n_valid, n_inv, n_miss = int(counts["valid"].sum()), int(counts["invalid"].sum()), int(counts["missing"].sum())
+    md += ["", "## 1. Quadros classificados", ""]
+    md.append(f"- Classificados: **{n_valid} de {meta['run1_total']}**")
+    md.append(f"- Respostas inválidas (após 2 novas tentativas): {n_inv}")
+    md.append(f"- Sem resposta (execução não concluída ou erro): {n_miss}")
+    md += ["", md_table(counts.rename(columns={"condition": "condição", "sample": "amostra", "valid": "classificados",
+                                                "invalid": "inválidas", "missing": "sem resposta"})), ""]
 
+    # 2. Tabela principal
+    md += ["## 2. Resultado principal", "",
+           f"Claude e {main_clip} (crop) nos mesmos quadros. Critério do TCC: revocação top-1 ≥ 50% "
+           "(acaso = 20%), com a precisão ao lado.", ""]
+    rows = []
+    for cond in sorted(df["condition"].unique()):
+        for clf, ps_path in (("Claude", out / cond / "per_state.csv"),
+                             (main_clip, out / "clip_subset" / "ViT-B-32" / "S" / cond / "per_state.csv")):
+            r = summary[(summary["classifier"] == ("LLM" if clf == "Claude" else clf)) & (summary["condition"] == cond)]
+            if r.empty:
+                continue
+            r = r.iloc[0]
+            rows.append({"condição": cond, "classificador": clf, "n": int(r["n_frames"]),
+                         "top-1": fmt_pct(r["accuracy_top1"]), "top-2": fmt_pct(r["accuracy_top2"]),
+                         "F1 macro": f"{r['f1_macro']:.3f}", "estados com revocação ≥ 50%": criterion_cell(ps_path)})
+    md += [md_table(pd.DataFrame(rows)) if rows else "Sem respostas válidas.", ""]
+
+    # 3. Precisão e revocação por estado (Claude)
     if not crit.empty:
-        md += ["## Revocação por estado (IC 95% de Wilson) e critério do TCC", "",
-               "Critério: revocação top-1 ≥ 50% (acaso = 20%). A precisão aparece ao lado.", ""]
+        md += ["## 3. Precisão e revocação por estado (Claude)", ""]
+        wide = pd.DataFrame({"estado": STATES})
         for cond in sorted(crit["condition"].unique()):
-            c = crit[crit["condition"] == cond]
-            t = pd.DataFrame({
-                "estado": c["state"],
-                "revocação": c["recall"].map(fmt_pct),
-                "IC 95%": [f"{fmt_pct(a)} – {fmt_pct(b)}" for a, b in zip(c["recall_ci_low"], c["recall_ci_high"])],
-                "precisão": c["precision"].map(fmt_pct),
-                "F1": c["f1"].map(lambda x: f"{x:.3f}"),
-                "n": c["support"],
-                "≥ 50%": c["meets_criterion"].map({True: "sim", False: "não"}),
-            })
-            md += [f"### {cond}", "", md_table(t), "", f"Matriz de confusão: `{cond}/confusion.png`", ""]
+            c = crit[crit["condition"] == cond].set_index("state")
+            wide[f"{cond} precisão"] = [fmt_pct(c.loc[s, "precision"]) for s in STATES]
+            wide[f"{cond} revocação"] = [fmt_pct(c.loc[s, "recall"]) for s in STATES]
+        md += [md_table(wide), ""]
 
+    # 4. Matriz de confusão (Claude)
+    md += ["## 4. Matriz de confusão (Claude)", "", "Linhas = estado real; colunas = top-1 predito.", ""]
+    for cond in sorted(df["condition"].unique()):
+        cm_path = out / cond / "confusion.csv"
+        if not cm_path.exists():
+            continue
+        cm = pd.read_csv(cm_path, index_col=0)
+        cm.index = [i.replace("true_", "") for i in cm.index]
+        cm.columns = [c.replace("pred_", "") for c in cm.columns]
+        cm.insert(0, "real \\ predito", cm.index)
+        md += [f"### {cond}", "", md_table(cm), "", f"Figura: `{cond}/confusion.png`", ""]
+
+    # 5. Rodada dupla
+    md += ["## 5. Rodada dupla (m1, 10 quadros por estado)", ""]
+    if "agreement_top1" in consistency:
+        md.append(f"Respostas top-1 iguais entre as duas rodadas: **{fmt_pct(consistency['agreement_top1'])}** "
+                  f"({consistency['n_both_valid']} quadros com resposta válida nas duas).")
+    else:
+        md.append("Rodada 2 não concluída.")
+    md.append("")
+
+    # 6. Metadados
+    md += ["## 6. Metadados", ""]
+    md.append(f"- Modelo: {', '.join(meta['model_requested']) or '—'} "
+              f"(informado pela API: {', '.join(meta['models_reported_by_api']) or '—'}); esforço: {', '.join(meta['effort']) or '—'}")
+    md.append(f"- Claude Code: {', '.join(meta['claude_versions']) or '—'}")
+    md.append(f"- Chamadas entre {meta['first_call']} e {meta['last_call']}")
+    md.append(f"- SHA-256 da pergunta (modelo, com as 5 linhas de estado): `{', '.join(meta['template_sha256']) or '—'}`")
+    md.append(f"- SHA-256 do system prompt: `{', '.join(meta['system_prompt_sha256']) or '—'}`")
+    md.append(f"- Amostra concluída: rodada 1 {meta['run1_completed']}/{meta['run1_total']}; "
+              f"rodada 2 {meta['run2_completed']}/{meta['run2_total']}")
+    md.append("")
+
+    # Apêndice
+    md += ["---", "", "## Apêndice: análises adicionais não usadas no texto", ""]
+    if not crit.empty:
+        md += ["### A.1 Revocação por estado com IC 95% de Wilson (Claude)", ""]
+        t = pd.DataFrame({
+            "condição": crit["condition"], "estado": crit["state"], "revocação": crit["recall"].map(fmt_pct),
+            "IC 95%": [f"{fmt_pct(a)} – {fmt_pct(b)}" for a, b in zip(crit["recall_ci_low"], crit["recall_ci_high"])],
+            "n": crit["support"],
+        })
+        md += [md_table(t), ""]
     if not mcn.empty:
         t = mcn.copy()
         t["llm_top1"] = t["llm_top1"].map(fmt_pct)
         t["clip_top1"] = t["clip_top1"].map(fmt_pct)
         t["p_value"] = t["p_value"].map(lambda p: f"{p:.4f}" if p >= 0.001 else f"{p:.1e}")
-        t = t.rename(columns={"condition": "condição", "clip": "CLIP", "llm_top1": "LLM top-1",
-                              "clip_top1": "CLIP top-1", "only_llm_correct": "só LLM acerta",
+        t = t.rename(columns={"condition": "condição", "clip": "CLIP (crop)", "llm_top1": "Claude top-1",
+                              "clip_top1": "CLIP top-1", "only_llm_correct": "só Claude acerta",
                               "only_clip_correct": "só CLIP acerta", "p_value": "p (McNemar exato)"})
-        md += ["## Comparação pareada com o CLIP (McNemar no acerto top-1)", "", md_table(t), ""]
-
-    md += ["## Consistência entre rodadas (m1, 10 quadros por estado)", ""]
-    if "agreement_top1" in consistency:
-        md.append(f"- Quadros com resposta válida nas duas rodadas: {consistency['n_both_valid']}/{consistency['n_run2_sample']}")
-        md.append(f"- Concordância do top-1: {fmt_pct(consistency['agreement_top1'])}")
-        md.append(f"- Kappa de Cohen: {consistency['cohen_kappa']:.3f}")
-        md.append(f"- Acurácia top-1 nesses quadros: rodada 1 {fmt_pct(consistency['accuracy_top1_run1'])}, "
-                  f"rodada 2 {fmt_pct(consistency['accuracy_top1_run2'])}")
-    else:
-        md.append("- Rodada 2 sem respostas válidas suficientes.")
-    md.append(f"- Rodada 2: {consistency['n_run2_invalid']} inválida(s), {consistency['n_run2_missing']} sem resposta")
+        md += ["### A.2 McNemar no acerto top-1 (Claude × CLIP, mesmos quadros)", "", md_table(t), ""]
+    md += ["### A.3 Kappa de Cohen entre as rodadas", ""]
+    md.append(f"κ = {consistency['cohen_kappa']:.3f}" if "cohen_kappa" in consistency else "Rodada 2 não concluída.")
     md.append("")
     (out / "RESUMO.md").write_text("\n".join(md), encoding="utf-8")
     print(f"resultados em {out}; resumo em {out / 'RESUMO.md'}")
